@@ -3650,5 +3650,19 @@
   "内存沙盒试播通过：命中 {0}{1}{2}（{3}ms）": "Phát thử trong bộ nhớ đạt: dùng {0}{1}{2} ({3}ms)",
   "检测到失效的系统回环代理环境变量，已切换为直连模式": "Phát hiện biến môi trường proxy trỏ về máy này không còn hoạt động, đã chuyển sang kết nối trực tiếp",
   "分块请求已取消": "Đã hủy yêu cầu tải phân đoạn",
-  "仅支持标准 HTTP(80) / HTTPS(443) 端口": "Chỉ hỗ trợ cổng chuẩn HTTP (80) / HTTPS (443)"
+  "仅支持标准 HTTP(80) / HTTPS(443) 端口": "Chỉ hỗ trợ cổng chuẩn HTTP (80) / HTTPS (443)",
+  "重试保存": "Thử lưu lại",
+  "正在重试...": "Đang thử lại...",
+  "保存失败，请检查文件占用后重试。": "Lưu thất bại, hãy kiểm tra xem tệp có đang bị chiếm dụng không rồi thử lại.",
+  "保存失败，目标文件可能正被其他程序占用，已保留原文件；请关闭占用后点击“重试保存”。": "Lưu thất bại vì tệp đích có thể đang bị chương trình khác sử dụng, tệp gốc đã được giữ lại; hãy đóng chương trình đang chiếm tệp rồi bấm \"Thử lưu lại\".",
+  "短剧档案保存失败，目标文件可能正被其他程序占用，已保留原文件；请关闭占用后点击“重试保存”。": "Không lưu được kho phim vì tệp đích có thể đang bị chương trình khác sử dụng, tệp gốc đã được giữ lại; hãy đóng chương trình đang chiếm tệp rồi bấm \"Thử lưu lại\".",
+  "播放进度保存失败，目标文件可能正被其他程序占用，已保留原文件；请关闭占用后点击“重试保存”。": "Không lưu được tiến độ xem vì tệp đích có thể đang bị chương trình khác sử dụng, tệp gốc đã được giữ lại; hãy đóng chương trình đang chiếm tệp rồi bấm \"Thử lưu lại\".",
+  "读取短剧档案失败，已保留原文件并暂停覆盖；请检查文件或目录权限，恢复数据后重启应用。": "Không đọc được kho phim. File gốc được giữ lại và ứng dụng tạm ngừng ghi đè; hãy kiểm tra quyền của file hoặc thư mục, khôi phục dữ liệu rồi mở lại ứng dụng.",
+  "短剧档案保存失败，已保留上次成功记录；请检查磁盘空间或目录权限。": "Không lưu được kho phim, bản lưu thành công gần nhất vẫn được giữ lại; hãy kiểm tra dung lượng ổ đĩa hoặc quyền thư mục.",
+  "原子写入已由更新的快照取消": "Đã hủy lần ghi này vì có dữ liệu mới hơn",
+  "无效的剧集 ID": "ID phim không hợp lệ",
+  "系列剧接口冷却中": "Chức năng tìm các phần của phim đang tạm nghỉ",
+  "查询同系列季度超时": "Tìm các phần cùng loạt phim quá lâu",
+  "系列剧接口返回异常": "Chức năng tìm các phần của phim trả về dữ liệu bất thường",
+  "查询同系列季度失败": "Không tìm được các phần cùng loạt phim"
 }
