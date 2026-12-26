@@ -3664,5 +3664,6 @@
   "系列剧接口冷却中": "Chức năng tìm các phần của phim đang tạm nghỉ",
   "查询同系列季度超时": "Tìm các phần cùng loạt phim quá lâu",
   "系列剧接口返回异常": "Chức năng tìm các phần của phim trả về dữ liệu bất thường",
-  "查询同系列季度失败": "Không tìm được các phần cùng loạt phim"
+  "查询同系列季度失败": "Không tìm được các phần cùng loạt phim",
+  "策略已实时发布至官网策略中心": "Cấu hình đã được đăng lên trung tâm cấu hình chính thức"
 }
