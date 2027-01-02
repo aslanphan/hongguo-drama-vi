@@ -1368,12 +1368,20 @@ test('fetchNewDramaCalendar fused mode combines full landpage latest uploads, of
   assert.ok(todayBucket);
   // 20 部全量最新上线剧 + 1 部翻页剧 + 1 部今日待上线剧 = 22 部（彻底突破 15 部上限，且重复 ID 已去重）
   assert.equal(todayBucket.count, 22);
-  // 第一条是今日待上线预约剧，紧接着是按最新上线时间倒序的已上线剧
-  assert.equal(todayBucket.items[0].series_id, '7760000000000000001');
-  assert.equal(todayBucket.items[0].upcoming, true);
-  assert.equal(todayBucket.items[0].reserved, true);
-  assert.equal(todayBucket.items[1].series_id, '7750000000000000099');
+  // 全天统一按上线/预计上线时间从早到晚升序排列：18:01..18:20 -> 19:39（已上线）-> 20:00（今日待上线）
+  assert.equal(todayBucket.items[0].series_id, '7750000000000000001');
+  assert.equal(todayBucket.items[0].upcoming, false);
+  assert.equal(todayBucket.items[1].series_id, '7750000000000000002');
   assert.equal(todayBucket.items[1].upcoming, false);
+  assert.equal(todayBucket.items[todayBucket.items.length - 2].series_id, '7750000000000000099');
+  assert.equal(todayBucket.items[todayBucket.items.length - 2].upcoming, false);
+  const lastTodayItem = todayBucket.items[todayBucket.items.length - 1];
+  assert.equal(lastTodayItem.series_id, '7760000000000000001');
+  assert.equal(lastTodayItem.upcoming, true);
+  assert.equal(lastTodayItem.reserved, true);
+  for (let i = 1; i < todayBucket.items.length; i += 1) {
+    assert.ok(todayBucket.items[i].publish_at >= todayBucket.items[i - 1].publish_at, 'today items must be chronologically ascending');
+  }
   // 验证重复 ID 7750000000000000001 去重合并字段（保留 multi-detail 精确时间、取较大 play_count、补全 description）
   const mergedDup = todayBucket.items.filter(i => i.series_id === '7750000000000000001');
   assert.equal(mergedDup.length, 1);
@@ -1635,7 +1643,12 @@ test('fetchNewDramaCalendar progressive mode returns Phase 1 fast, merges Phase 
   assert.equal(phase1.days.length, 3, 'Phase 1 must immediately render 15-day/calendar skeleton');
   assert.equal(phase1.undatedReleased.length, 0, 'Phase 1 must suppress undatedReleased before multi-detail');
   const p1Today = phase1.days.find(d => d.dateKey === '2026-12-31');
+  const p1Tomorrow = phase1.days.find(d => d.dateKey === '2027-01-01');
   assert.equal(p1Today.count, 2, 'Phase 1 today includes official upcoming + released_today short_play');
+  assert.equal(p1Today.loaded, true, 'Phase 1 today bucket is loaded');
+  assert.equal(p1Today.synced, false, 'Phase 1 days are not yet fully synced');
+  assert.equal(p1Tomorrow.loaded, false, 'unfetched Phase 1 future date must report loaded=false so UI avoids fake 0 count');
+  assert.equal(p1Tomorrow.synced, false);
 
   // 放行 comicGate，不放行 ssrGate：Phase 2 必须在 SSR 仍挂起时正常完成（证明 SSR 不阻断）
   releaseComic();
@@ -1645,6 +1658,7 @@ test('fetchNewDramaCalendar progressive mode returns Phase 1 fast, merges Phase 
   assert.equal(phase2.days.find(d => d.dateKey === '2026-12-31').count, 3, 'Phase 2 merges comic today item');
   assert.equal(phase2.days.find(d => d.dateKey === '2026-12-30').count, 1, 'Phase 2 places dated yesterday item');
   assert.equal(phase2.days.find(d => d.dateKey === '2027-01-01').count, 1, 'Phase 2 loads remaining subscribe dates');
+  assert.ok(phase2.days.every(d => d.loaded === true && d.synced === true), 'Phase 2 complete days must report loaded=true and synced=true');
   assert.ok(!phase2.days.some(d => d.dateKey === '2027-01-20'), 'SSR has not resolved yet');
 
   // 放行 ssrGate：SSR 独立在后台补丁合入远期日期
@@ -1849,4 +1863,590 @@ test('shanghaiParts reuses module-level Intl.DateTimeFormat and prewarmNewDramas
   assert.equal(await prewarmNewDramasDevice({
     identityRequest: async () => { throw new Error('offline'); },
   }), false);
+});
+
+test('fetchNewDramaCalendar uses V5 74532 with CN headers and parallel multi-page bursts for future/past dates beyond MAX_CALENDAR_ROUNDS (#317)', async () => {
+  clearNewDramasCache();
+  const mockIdentity = async () => ({
+    device_id: '1234567890123456789',
+    iid: '9876543210987654321',
+    cdid: '12345678-1234-4234-8234-123456789012',
+  });
+  const now = Date.parse('2027-01-01T02:00:00Z');
+  const seenVersions = new Set();
+  const seenRegions = new Set();
+  const tomorrowOffsets = [];
+
+  const makeItems = (prefix, start, count, isOnline, ts) => Array.from({ length: count }, (_, idx) => {
+    const num = start + idx + 1;
+    const id = `${prefix}${String(num).padStart(12, '0')}`;
+    return isOnline
+      ? {
+          is_online: true,
+          item_id: '0',
+          schedule_publish_time: Math.floor(ts / 1000),
+          subscribe_data: { series_id: id, title: `历史剧${num}`, episode_cnt: 40 },
+        }
+      : {
+          is_online: false,
+          item_id: id,
+          name: `明日新剧${num}`,
+          expected_rec_text: `${100 - (num % 50)}万人预约`,
+          schedule_publish_time: Math.floor(ts / 1000),
+        };
+  });
+
+  const calendarRequest = async (signed) => {
+    const url = new URL(signed.url);
+    seenVersions.add(url.searchParams.get('version_code'));
+    seenRegions.add(signed.headers['x-tt-store-region']);
+    const targetDate = url.searchParams.get('target_date') || '';
+    const offset = Number(url.searchParams.get('offset') || 0);
+    if (!targetDate || targetDate === '20270101') {
+      return {
+        code: 0,
+        data: {
+          calendar_schema: { date_list: ['20261231', '20270101', '20270102'], default_date: '20270101', current_date: '20270101' },
+          has_more: false,
+          next_offset: 1,
+          subscribe_items: makeItems('7900001', 0, 1, false, Date.parse('2027-01-01T04:00:00Z')),
+        },
+      };
+    }
+    if (targetDate === '20270102') {
+      tomorrowOffsets.push(offset);
+      const total = 180;
+      const chunk = Math.max(0, Math.min(24, total - offset));
+      const nextOffset = offset + chunk;
+      return {
+        code: 0,
+        data: {
+          has_more: nextOffset < total,
+          next_offset: nextOffset,
+          session_id: 'sess-tom-v5',
+          calendar_loc_info: { start_pos: offset, end_pos: nextOffset, down_has_more: nextOffset < total, up_has_more: offset > 0 },
+          subscribe_items: makeItems('7900002', offset, chunk, false, Date.parse('2027-01-02T04:00:00Z')),
+        },
+      };
+    }
+    if (targetDate === '20261231') {
+      const total = 60;
+      const chunk = Math.max(0, Math.min(15, total - offset));
+      const nextOffset = offset + chunk;
+      return {
+        code: 0,
+        data: {
+          has_more: nextOffset < total,
+          next_offset: nextOffset,
+          session_id: 'sess-past-v5',
+          subscribe_items: makeItems('7900003', offset, chunk, true, Date.parse('2026-12-31T04:00:00Z')),
+        },
+      };
+    }
+    return { code: 0, data: { has_more: false, next_offset: 0, subscribe_items: [] } };
+  };
+
+  const cal = await fetchNewDramaCalendar({
+    now,
+    subscribeInitialPages: 3,
+    subscribeBurstPages: 3,
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 500, data: '' }),
+  });
+
+  assert.equal(cal.success, true);
+  assert.ok(seenVersions.has('74532'), 'subscribe/list must use V5 version_code 74532');
+  assert.ok(seenRegions.has('cn'), 'subscribe/list must preserve CN store region header');
+  assert.equal(cal.days.find(d => d.dateKey === '2027-01-02')?.count, 72, 'initial future burst loads 3 pages (72 items)');
+  assert.equal(cal.days.find(d => d.dateKey === '2027-01-02')?.hasMore, true);
+  assert.equal(cal.days.find(d => d.dateKey === '2026-12-31')?.count, 45, 'initial past burst loads 3 pages (45 items)');
+
+  // 触发单日突发翻页：明日应再拉 3 页至 144 部，且保持 hasMore=true
+  const burst1 = await fetchNewDramaCalendar({
+    now,
+    loadMore: true,
+    targetDateKey: '2027-01-02',
+    subscribeBurstPages: 3,
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+  });
+  assert.equal(burst1.days.find(d => d.dateKey === '2027-01-02')?.count, 144);
+  assert.equal(burst1.days.find(d => d.dateKey === '2027-01-02')?.hasMore, true);
+
+  // 再拉一轮到达全部 180 部并自然结束
+  const burst2 = await fetchNewDramaCalendar({
+    now,
+    loadMore: true,
+    targetDateKey: '2027-01-02',
+    subscribeBurstPages: 3,
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+  });
+  assert.equal(burst2.days.find(d => d.dateKey === '2027-01-02')?.count, 180);
+  assert.equal(burst2.days.find(d => d.dateKey === '2027-01-02')?.hasMore, false);
+  assert.ok(tomorrowOffsets.includes(24) && tomorrowOffsets.includes(48), 'future pages advance in 24-item offsets');
+});
+
+test('fetchNewDramaCalendar filters uncurated landpage comic/AI uploads when official subscribe calendar has released items for that date (#317)', async () => {
+  clearNewDramasCache();
+  const mockIdentity = async () => ({
+    device_id: '1234567890123456789',
+    iid: '9876543210987654321',
+    cdid: '12345678-1234-4234-8234-123456789012',
+  });
+  const now = Date.parse('2027-01-01T08:00:00Z');
+  const todayTs = Date.parse('2027-01-01T02:00:00Z');
+
+  const request = async (signed) => {
+    const body = JSON.parse(signed.body.toString());
+    const genre = body.select_items.genre[0];
+    const sort = body.select_items.sort[0];
+    if (genre === 'comic_series' && sort === 'online_time' && body.offset === 0) {
+      return {
+        code: 0,
+        data: {
+          has_more: false,
+          video_data: [
+            // Uncurated bulk UGC comic (content_type 1004, no released_today badge) -> should NOT flood today when official subscribe/list has released items
+            { series_id: '7881000000000000001', title: '海量未入选漫剧1', episode_cnt: 30, content_type: '1004' },
+            // Curated comic also present in official subscribe/list -> MUST remain
+            { series_id: '7881000000000000002', title: '官方精选漫剧', episode_cnt: 40, content_type: '1004' },
+          ],
+        },
+      };
+    }
+    return { code: 0, data: { has_more: false, video_data: [] } };
+  };
+
+  const calendarRequest = async () => ({
+    code: 0,
+    data: {
+      calendar_schema: { date_list: ['20270101'], default_date: '20270101', current_date: '20270101' },
+      has_more: false,
+      next_offset: 2,
+      subscribe_items: [
+        {
+          is_online: true,
+          item_id: '0',
+          subscribe_data: { series_id: '7881000000000000002', title: '官方精选漫剧', episode_cnt: 40, content_type: '1004' },
+          schedule_publish_time: Math.floor(todayTs / 1000),
+        },
+        {
+          is_online: false,
+          item_id: '7881000000000000003',
+          name: '今日待上线新剧',
+          expected_rec_text: '80万人预约',
+          schedule_publish_time: Math.floor(Date.parse('2027-01-01T10:00:00Z') / 1000),
+        },
+      ],
+    },
+  });
+
+  const multiDetailLoader = async (ids) => {
+    const map = new Map();
+    for (const id of ids) map.set(id, { first_online_time: todayTs, schedule_publish_time: 0 });
+    return map;
+  };
+
+  const cal = await fetchNewDramaCalendar({
+    now,
+    identityRequest: mockIdentity,
+    request,
+    calendarRequest,
+    multiDetailLoader,
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+
+  const today = cal.days.find(d => d.dateKey === '2027-01-01');
+  assert.ok(today);
+  const ids = today.items.map(i => i.series_id);
+  assert.equal(ids.includes('7881000000000000001'), false, 'uncurated UGC comic must not inflate today bucket');
+  assert.equal(ids.includes('7881000000000000002'), true, 'official curated comic stays');
+  assert.equal(ids.includes('7881000000000000003'), true, 'today upcoming drama stays');
+  assert.equal(today.count, 2);
+});
+
+test('compareCalendarDayItems sorts both released and upcoming chronologically ascending with undated last and deterministic tie-breakers (#317)', () => {
+  const { compareCalendarDayItems } = require('./hongguo-new-dramas');
+
+  // 1) 昨日/历史日期（全部已上线）：按 publish_at 升序 -> 同时间点播放量降序 -> 收藏数降序 -> series_id 升序；无精确时间排最后
+  const pastItems = [
+    { series_id: '9100000000000000005', upcoming: false, publish_at: 0, play_count: 100, favorite_count: 90 },
+    { series_id: '9100000000000000004', upcoming: false, publish_at: Date.parse('2027-01-01T10:00:00Z'), play_count: 500, favorite_count: 10 },
+    { series_id: '9100000000000000003', upcoming: false, publish_at: Date.parse('2027-01-01T02:00:00Z'), play_count: 300, favorite_count: 50 },
+    { series_id: '9100000000000000002', upcoming: false, publish_at: Date.parse('2027-01-01T02:00:00Z'), play_count: 300, favorite_count: 50 },
+    { series_id: '9100000000000000001', upcoming: false, publish_at: Date.parse('2027-01-01T02:00:00Z'), play_count: 300, favorite_count: 200 },
+    { series_id: '9100000000000000000', upcoming: false, publish_at: Date.parse('2027-01-01T02:00:00Z'), play_count: 900, favorite_count: 10 },
+    { series_id: '9100000000000000006', upcoming: false, publish_at: 0, play_count: 800, favorite_count: 10 },
+    { series_id: '9100000000000000007', upcoming: false, publish_at: Date.parse('2027-01-01T00:00:00Z'), play_count: 10, favorite_count: 5 },
+  ];
+  assert.deepEqual([...pastItems].sort(compareCalendarDayItems).map(i => i.series_id), [
+    '9100000000000000007', // 00:00
+    '9100000000000000000', // 02:00 play 900
+    '9100000000000000001', // 02:00 play 300, fav 200
+    '9100000000000000002', // 02:00 play 300, fav 50, id ...002
+    '9100000000000000003', // 02:00 play 300, fav 50, id ...003
+    '9100000000000000004', // 10:00
+    '9100000000000000006', // undated play 800
+    '9100000000000000005', // undated play 100
+  ]);
+
+  // 2) 今日混合（已上线 + 待上线）：全天按时间轴从早到晚统一升序顺滑衔接，同时间点已上线在待上线之前，无精确时间统一排后
+  const todayMixed = [
+    { series_id: '9000000000000000010', upcoming: false, publish_at: Date.parse('2027-01-02T01:00:00Z'), play_count: 500 },
+    { series_id: '9000000000000000011', upcoming: false, publish_at: Date.parse('2027-01-02T03:00:00Z'), play_count: 100 },
+    { series_id: '9000000000000000012', upcoming: false, publish_at: Date.parse('2027-01-02T03:00:00Z'), play_count: 900 },
+    { series_id: '9000000000000000013', upcoming: false, publish_at: 0, play_count: 50 },
+    { series_id: '9000000000000000014', upcoming: true, publish_at: Date.parse('2027-01-02T03:00:00Z'), reservation_text: '99万人预约' },
+    { series_id: '9000000000000000005', upcoming: true, publish_at: Date.parse('2027-01-02T09:00:00Z'), reservation_text: '' },
+    { series_id: '9000000000000000002', upcoming: true, publish_at: Date.parse('2027-01-02T05:00:00Z'), reservation_text: '5万人预约' },
+    { series_id: '9000000000000000001', upcoming: true, publish_at: Date.parse('2027-01-02T05:00:00Z'), reservation_text: '30万人预约' },
+    { series_id: '9000000000000000004', upcoming: true, publish_at: Date.parse('2027-01-02T07:00:00Z'), reservation_text: '' },
+    { series_id: '9000000000000000006', upcoming: true, publish_at: 0, reservation_text: '80万人预约' },
+  ];
+  assert.deepEqual([...todayMixed].sort(compareCalendarDayItems).map(i => i.series_id), [
+    '9000000000000000010', // 01:00 released
+    '9000000000000000012', // 03:00 released (play 900)
+    '9000000000000000011', // 03:00 released (play 100)
+    '9000000000000000014', // 03:00 upcoming (same timestamp -> after released)
+    '9000000000000000001', // 05:00 upcoming (30w)
+    '9000000000000000002', // 05:00 upcoming (5w)
+    '9000000000000000004', // 07:00 upcoming
+    '9000000000000000005', // 09:00 upcoming
+    '9000000000000000013', // undated released
+    '9000000000000000006', // undated upcoming
+  ]);
+
+  // 3) 未来日期（全部待上线）：按 publish_at 升序 -> 预约数降序 -> 收藏数降序 -> series_id 升序；无精确时间排最后
+  const futureItems = [
+    { series_id: '9200000000000000006', upcoming: true, publish_at: 0, reservation_text: '50万人预约', favorite_count: 10 },
+    { series_id: '9200000000000000005', upcoming: true, publish_at: 0, reservation_text: '10万人预约', favorite_count: 500 },
+    { series_id: '9200000000000000004', upcoming: true, publish_at: Date.parse('2027-01-03T08:00:00Z'), reservation_text: '20万人预约', favorite_count: 100 },
+    { series_id: '9200000000000000003', upcoming: true, publish_at: Date.parse('2027-01-03T02:00:00Z'), reservation_text: '20万人预约', favorite_count: 100 },
+    { series_id: '9200000000000000002', upcoming: true, publish_at: Date.parse('2027-01-03T02:00:00Z'), reservation_text: '20万人预约', favorite_count: 100 },
+    { series_id: '9200000000000000001', upcoming: true, publish_at: Date.parse('2027-01-03T02:00:00Z'), reservation_text: '20万人预约', favorite_count: 300 },
+    { series_id: '9200000000000000000', upcoming: true, publish_at: Date.parse('2027-01-03T02:00:00Z'), reservation_text: '1.2亿人预约', favorite_count: 1 },
+  ];
+  assert.deepEqual([...futureItems].sort(compareCalendarDayItems).map(i => i.series_id), [
+    '9200000000000000000', // 02:00 1.2亿
+    '9200000000000000001', // 02:00 20w, fav 300
+    '9200000000000000002', // 02:00 20w, fav 100, id ...002
+    '9200000000000000003', // 02:00 20w, fav 100, id ...003
+    '9200000000000000004', // 08:00
+    '9200000000000000006', // undated 50w
+    '9200000000000000005', // undated 10w
+  ]);
+});
+
+test('fetchNewDramaCalendar orders yesterday, today (released -> upcoming), and tomorrow all ascending by publish time (#317)', async () => {
+  clearNewDramasCache();
+  const mockIdentity = async () => ({
+    device_id: '1234567890123456789',
+    iid: '9876543210987654321',
+    cdid: '12345678-1234-4234-8234-123456789012',
+  });
+  const now = Date.parse('2027-01-02T04:00:00Z'); // 2027-01-02 12:00 CST
+
+  const calendarRequest = async (_signed, _deadline, params) => {
+    const dk = params.target_date || '20270102';
+    if (dk === '20270101') {
+      return {
+        code: 0,
+        data: {
+          has_more: false,
+          next_offset: 3,
+          subscribe_items: [
+            { is_online: true, item_id: '0', schedule_publish_time: Math.floor(Date.parse('2027-01-01T12:00:00Z') / 1000), subscribe_data: { series_id: '9300000000000000003', title: '昨日晚间剧', episode_cnt: 40 } },
+            { is_online: true, item_id: '0', subscribe_data: { series_id: '9300000000000000004', title: '昨日无时间剧', episode_cnt: 40 } },
+            { is_online: true, item_id: '0', schedule_publish_time: Math.floor(Date.parse('2027-01-01T00:00:00Z') / 1000), subscribe_data: { series_id: '9300000000000000001', title: '昨日早间剧', episode_cnt: 40 } },
+            { is_online: true, item_id: '0', schedule_publish_time: Math.floor(Date.parse('2027-01-01T04:00:00Z') / 1000), subscribe_data: { series_id: '9300000000000000002', title: '昨日午间剧', episode_cnt: 40 } },
+          ],
+        },
+      };
+    }
+    if (dk === '20270103') {
+      return {
+        code: 0,
+        data: {
+          has_more: false,
+          next_offset: 3,
+          subscribe_items: [
+            { is_online: false, item_id: '9300000000000000023', name: '明日晚间剧', schedule_publish_time: Math.floor(Date.parse('2027-01-03T11:00:00Z') / 1000) },
+            { is_online: false, item_id: '9300000000000000024', name: '明日无时间剧' },
+            { is_online: false, item_id: '9300000000000000021', name: '明日早间剧', schedule_publish_time: Math.floor(Date.parse('2027-01-03T01:00:00Z') / 1000) },
+          ],
+        },
+      };
+    }
+    return {
+      code: 0,
+      data: {
+        calendar_schema: { date_list: ['20270101', '20270102', '20270103'], default_date: '20270102', current_date: '20270102' },
+        has_more: false,
+        next_offset: 4,
+        subscribe_items: [
+          { is_online: false, item_id: '9300000000000000014', name: '今日晚间待上线', schedule_publish_time: Math.floor(Date.parse('2027-01-02T10:00:00Z') / 1000) },
+          { is_online: true, item_id: '0', schedule_publish_time: Math.floor(Date.parse('2027-01-02T03:00:00Z') / 1000), subscribe_data: { series_id: '9300000000000000012', title: '今日午间已上线', episode_cnt: 40 } },
+          { is_online: false, item_id: '9300000000000000013', name: '今日下午待上线', schedule_publish_time: Math.floor(Date.parse('2027-01-02T06:00:00Z') / 1000) },
+          { is_online: true, item_id: '0', schedule_publish_time: Math.floor(Date.parse('2027-01-02T00:00:00Z') / 1000), subscribe_data: { series_id: '9300000000000000011', title: '今日早间已上线', episode_cnt: 40 } },
+          { is_online: true, item_id: '0', subscribe_data: { series_id: '9300000000000000015', title: '今日无时间已上线', episode_cnt: 40 } },
+        ],
+      },
+    };
+  };
+
+  const cal = await fetchNewDramaCalendar({
+    now,
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+
+  assert.equal(cal.success, true);
+  assert.deepEqual(
+    cal.days.find(d => d.dateKey === '2027-01-01')?.items.map(i => i.series_id),
+    ['9300000000000000001', '9300000000000000002', '9300000000000000003', '9300000000000000004'],
+  );
+  assert.deepEqual(
+    cal.days.find(d => d.dateKey === '2027-01-02')?.items.map(i => i.series_id),
+    ['9300000000000000011', '9300000000000000012', '9300000000000000013', '9300000000000000014', '9300000000000000015'],
+  );
+  assert.deepEqual(
+    cal.days.find(d => d.dateKey === '2027-01-03')?.items.map(i => i.series_id),
+    ['9300000000000000021', '9300000000000000023', '9300000000000000024'],
+  );
+});
+
+test('fetchNewDramaCalendar loadMore keeps session alive beyond 2 minutes and no-ops without mutating other dates when target date is exhausted (#317)', async (t) => {
+  clearNewDramasCache();
+  let fakeNow = Date.parse('2027-01-02T02:00:00Z');
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  const mockIdentity = async () => ({
+    device_id: '1234567890123456789',
+    iid: '9876543210987654321',
+    cdid: '12345678-1234-4234-8234-123456789012',
+  });
+  let landpageCalls = 0;
+  let calendarCalls = 0;
+  const request = async () => {
+    landpageCalls += 1;
+    return { code: 0, data: { has_more: true, next_offset: 100, session_id: 'land-s', video_data: [] } };
+  };
+  const calendarRequest = async (_signed, _deadline, params) => {
+    calendarCalls += 1;
+    const dk = params.target_date || '20270102';
+    const isTomorrow = dk === '20270103';
+    const off = Number(params.offset) || 0;
+    const items = isTomorrow
+      ? (off === 0
+        ? [{ is_online: false, item_id: '7900000000000000001', name: '明日1', schedule_publish_time: Math.floor(Date.parse('2027-01-03T02:00:00Z') / 1000) }]
+        : [{ is_online: false, item_id: '7900000000000000002', name: '明日2', schedule_publish_time: Math.floor(Date.parse('2027-01-03T04:00:00Z') / 1000) }])
+      : [{ is_online: false, item_id: '7900000000000000003', name: '今日1', schedule_publish_time: Math.floor(Date.parse('2027-01-02T06:00:00Z') / 1000) }];
+    return {
+      code: 0,
+      data: {
+        calendar_schema: { date_list: ['20270102', '20270103'], default_date: '20270102', current_date: '20270102' },
+        session_id: `sub-${dk}`,
+        has_more: isTomorrow && off === 0,
+        next_offset: off + items.length,
+        subscribe_items: items,
+      },
+    };
+  };
+
+  const first = await fetchNewDramaCalendar({
+    now: fakeNow,
+    identityRequest: mockIdentity,
+    request,
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+  assert.equal(first.days.find(d => d.dateKey === '2027-01-02')?.hasMore, false);
+  assert.equal(first.days.find(d => d.dateKey === '2027-01-03')?.hasMore, true);
+  assert.equal(first.days.find(d => d.dateKey === '2027-01-03')?.count, 1);
+
+  // Advance 5 minutes (> 2 min cache TTL, < 30 min session TTL)
+  fakeNow += 5 * 60 * 1000;
+  const landBefore = landpageCalls;
+  const moreTomorrow = await fetchNewDramaCalendar({
+    loadMore: true,
+    targetDateKey: '2027-01-03',
+    now: fakeNow,
+    identityRequest: mockIdentity,
+    request,
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+  assert.equal(landpageCalls, landBefore, 'targetDateKey loadMore after 5 min must reuse session without re-fetching landpage');
+  assert.equal(moreTomorrow.days.find(d => d.dateKey === '2027-01-03')?.count, 2);
+  assert.equal(moreTomorrow.days.find(d => d.dateKey === '2027-01-03')?.hasMore, false);
+  assert.equal(moreTomorrow.days.find(d => d.dateKey === '2027-01-02')?.count, 1, 'other date counts stay untouched');
+
+  // Calling loadMore again on an already-exhausted targetDateKey must be a pure no-op
+  const calCallsBeforeNoop = calendarCalls;
+  const noop = await fetchNewDramaCalendar({
+    loadMore: true,
+    targetDateKey: '2027-01-03',
+    now: fakeNow,
+    identityRequest: mockIdentity,
+    request,
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+  assert.equal(calendarCalls, calCallsBeforeNoop, 'exhausted targetDateKey must not fire extra network requests');
+  assert.equal(landpageCalls, landBefore, 'exhausted targetDateKey must not fall through to global landpage loadMore');
+  assert.equal(noop.days.find(d => d.dateKey === '2027-01-03')?.count, 2);
+});
+
+test('fetchNewDramaCalendar initial sync exhausts >22-page today (online + parallel subscribe_offset waves) and >20-page future dates so scroll-to-bottom never jumps counts (#317)', async () => {
+  clearNewDramasCache();
+  const mockIdentity = async () => ({
+    device_id: '1234567890123456789',
+    iid: '9876543210987654321',
+    cdid: '12345678-1234-4234-8234-123456789012',
+  });
+  const now = Date.parse('2027-01-02T04:00:00Z');
+  const todayUpcomingTotal = 600; // 25 pages of 24 after 2 online/transition pages (27 pages total > old 22-page cap)
+  const tomorrowTotal = 600; // 25 pages of 24 (> old 20-page cap)
+  const todaySubOffsetsSeen = [];
+  let maxTodayConcurrency = 0;
+  let activeTodayCalls = 0;
+
+  const makeSubItems = (prefix, start, count, isOnline, tsMs) => Array.from({ length: count }, (_, idx) => {
+    const id = `${prefix}${String(start + idx).padStart(10, '0')}`;
+    return {
+      is_online: isOnline,
+      item_id: isOnline ? '0' : id,
+      subscribe_data: {
+        series_id: id,
+        title: `剧集${prefix}-${start + idx}`,
+        episode_cnt: isOnline ? 40 : 0,
+        content_type: isOnline ? '1' : '1007',
+      },
+      schedule_publish_time: Math.floor(tsMs / 1000),
+    };
+  });
+
+  const calendarRequest = async (_signed, _deadline, params) => {
+    const dk = params.target_date || '20270102';
+    const offset = Number(params.offset) || 0;
+    const subOff = params.subscribe_offset !== undefined ? Number(params.subscribe_offset) : null;
+
+    if (dk === '20270102') {
+      activeTodayCalls += 1;
+      maxTodayConcurrency = Math.max(maxTodayConcurrency, activeTodayCalls);
+      await new Promise(r => setTimeout(r, 2));
+      activeTodayCalls -= 1;
+
+      if (offset === 0 && subOff === null) {
+        return {
+          code: 0,
+          data: {
+            calendar_schema: { date_list: ['20270102', '20270103'], default_date: '20270102', current_date: '20270102' },
+            session_id: 'sess-today',
+            has_more: true,
+            next_offset: 15,
+            subscribe_items: makeSubItems('8010000', 0, 15, true, Date.parse('2027-01-02T01:00:00Z')),
+          },
+        };
+      }
+      if (offset === 15 && subOff === null) {
+        // Transition page: finishes online items (5) + first 24 upcoming items, switches to subscribe_offset=23
+        return {
+          code: 0,
+          data: {
+            session_id: 'sess-today',
+            has_more: true,
+            next_offset: 24,
+            calendar_loc_info: { subscribe_offset: 23, down_has_more: true },
+            subscribe_items: [
+              ...makeSubItems('8010000', 15, 5, true, Date.parse('2027-01-02T01:30:00Z')),
+              ...makeSubItems('8020000', 0, 24, false, Date.parse('2027-01-02T06:00:00Z')),
+            ],
+          },
+        };
+      }
+      todaySubOffsetsSeen.push({ offset, subOff });
+      const remaining = Math.max(0, todayUpcomingTotal - offset);
+      const chunk = Math.min(24, remaining);
+      const nextOffset = offset + chunk;
+      const nextSub = subOff + chunk;
+      const hasMore = nextOffset < todayUpcomingTotal;
+      return {
+        code: 0,
+        data: {
+          session_id: 'sess-today',
+          has_more: false,
+          next_offset: nextOffset,
+          calendar_loc_info: { subscribe_offset: nextSub, down_has_more: hasMore },
+          subscribe_items: makeSubItems('8020000', offset, chunk, false, Date.parse('2027-01-02T06:00:00Z')),
+        },
+      };
+    }
+
+    if (dk === '20270103') {
+      const remaining = Math.max(0, tomorrowTotal - offset);
+      const chunk = Math.min(24, remaining);
+      const nextOffset = offset + chunk;
+      const hasMore = nextOffset < tomorrowTotal;
+      return {
+        code: 0,
+        data: {
+          session_id: 'sess-tom',
+          has_more: hasMore,
+          next_offset: nextOffset,
+          calendar_loc_info: { down_has_more: hasMore },
+          subscribe_items: makeSubItems('8030000', offset, chunk, false, Date.parse('2027-01-03T06:00:00Z')),
+        },
+      };
+    }
+
+    return { code: 0, data: { has_more: false, next_offset: 0, subscribe_items: [] } };
+  };
+
+  // Pass explicit 60-page initial budget (matching live default) to verify full EOF & parallel today waves
+  const cal = await fetchNewDramaCalendar({
+    now,
+    subscribeInitialPages: 60,
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest,
+    multiDetailLoader: async () => new Map(),
+    ssrRequest: async () => ({ status: 404, data: '' }),
+  });
+
+  const today = cal.days.find(d => d.dateKey === '2027-01-02');
+  const tomorrow = cal.days.find(d => d.dateKey === '2027-01-03');
+  assert.equal(today?.count, 20 + todayUpcomingTotal, 'today must load all online + upcoming pages without cutting off at 22 pages');
+  assert.equal(today?.hasMore, false, 'today must be fully exhausted on initial sync');
+  assert.equal(tomorrow?.count, tomorrowTotal, 'tomorrow must load all 25 pages without cutting off at 20 pages');
+  assert.equal(tomorrow?.hasMore, false, 'tomorrow must be fully exhausted on initial sync');
+  assert.ok(maxTodayConcurrency >= 2, `today subscribe_offset tail must parallelize waves (maxConcurrency=${maxTodayConcurrency})`);
+  assert.ok(todaySubOffsetsSeen.some(p => p.offset === 48 && p.subOff === 47), 'parallel wave must advance both offset and subscribe_offset by 24');
+
+  // Subsequent scroll-to-bottom loadMore must be a pure no-op with stable count
+  const afterScrollToday = await fetchNewDramaCalendar({
+    now,
+    loadMore: true,
+    targetDateKey: '2027-01-02',
+    identityRequest: mockIdentity,
+    request: async () => ({ code: 0, data: { has_more: false, video_data: [] } }),
+    calendarRequest: async () => { throw new Error('must not request network after EOF'); },
+    multiDetailLoader: async () => new Map(),
+  });
+  assert.equal(afterScrollToday.days.find(d => d.dateKey === '2027-01-02')?.count, 20 + todayUpcomingTotal);
+  assert.equal(afterScrollToday.days.find(d => d.dateKey === '2027-01-02')?.hasMore, false);
 });

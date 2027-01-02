@@ -98,15 +98,19 @@ test('resolvePortableExePath only accepts win32 .exe paths', () => {
   );
 });
 
-test('buildR2PortablePlan builds official R2 URLs for exe and dir modes', () => {
-  const dirPlan = buildR2PortablePlan('10.5.0', 'dir');
-  assert.equal(dirPlan?.assetName, 'hongguo-downloader-10.5-win-x64.zip');
-  assert.equal(dirPlan?.assetUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.5/hongguo-downloader-10.5-win-x64.zip');
-  assert.equal(dirPlan?.checksumUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.5/SHA256SUMS.txt');
+test('buildR2PortablePlan builds official R2 URLs for exe and dir modes preserving three-part versions', () => {
+  const dirPlan = buildR2PortablePlan('10.8.0', 'dir');
+  assert.equal(dirPlan?.assetName, 'hongguo-downloader-10.8.0-win-x64.zip');
+  assert.equal(dirPlan?.assetUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.8.0/hongguo-downloader-10.8.0-win-x64.zip');
+  assert.equal(dirPlan?.checksumUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.8.0/SHA256SUMS.txt');
 
-  const exePlan = buildR2PortablePlan('10.4.9', 'exe');
-  assert.equal(exePlan?.assetName, 'hongguo-downloader-10.4.9-win-x64.exe');
-  assert.equal(exePlan?.assetUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.4.9/hongguo-downloader-10.4.9-win-x64.exe');
+  const exePlan = buildR2PortablePlan('10.8.0', 'exe');
+  assert.equal(exePlan?.assetName, 'hongguo-downloader-10.8.0-win-x64.exe');
+  assert.equal(exePlan?.assetUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.8.0/hongguo-downloader-10.8.0-win-x64.exe');
+
+  const legacyDirPlan = buildR2PortablePlan('10.5', 'dir');
+  assert.equal(legacyDirPlan?.assetName, 'hongguo-downloader-10.5-win-x64.zip');
+  assert.equal(legacyDirPlan?.assetUrl, 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.5/hongguo-downloader-10.5-win-x64.zip');
 });
 
 test('selectPortableAsset picks release win-x64.exe or Chinese portable exe and SHA256SUMS.txt', () => {
@@ -1525,4 +1529,72 @@ test('cancel during install disposes the prepared portable bridge directory with
   updater.cancel();
   assert.equal(updater.getState().status, 'idle');
   await waitFor(() => !fs.readdirSync(tempDir).some((n) => /^hongguo-bridge-[a-zA-Z0-9]{6}$/.test(n)), 10000);
+});
+
+test('createWinPortableUpdater emits source, fallbackFrom, and finite bytesPerSecond across R2 and GitHub fallback', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-portable-src-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const appDir = path.join(tmpDir, 'app');
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.writeFileSync(path.join(appDir, PORTABLE_MARKER), 'portable\n');
+  const exePath = path.join(appDir, '红果短剧.exe');
+  fs.writeFileSync(exePath, 'MZold');
+
+  const zipBytes = buildTestZip([
+    { name: 'portable.marker', data: 'portable\n' },
+    { name: 'resources/app.asar', data: 'new-asar' },
+    { name: '红果短剧.exe', data: 'MZnew' },
+  ]);
+  const zipHash = crypto.createHash('sha256').update(zipBytes).digest('hex');
+  const checksumText = `${zipHash}  hongguo-downloader-10.8.1-win-x64.zip\n`;
+
+  const states = [];
+  const updater = createWinPortableUpdater({
+    currentVersion: '10.8.0',
+    isEnabled: () => true,
+    emit: (st) => states.push(st),
+    env: {},
+    execPath: exePath,
+    platform: 'win32',
+    pid: 88803,
+    sessionFetch: async (url) => {
+      if (url.includes('r2.dev')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('api.github.com')) {
+        return new Response(JSON.stringify({
+          tag_name: 'v10.8.1',
+          assets: [
+            {
+              name: 'hongguo-downloader-10.8.1-win-x64.zip',
+              browser_download_url: 'https://github.com/jackotom/hongguo-drama/releases/download/v10.8.1/hongguo-downloader-10.8.1-win-x64.zip',
+              size: zipBytes.length,
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              browser_download_url: 'https://github.com/jackotom/hongguo-drama/releases/download/v10.8.1/SHA256SUMS.txt',
+              size: checksumText.length,
+            },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return new Response(checksumText, { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response(zipBytes, {
+        status: 200,
+        headers: { 'content-length': String(zipBytes.length), 'content-type': 'application/zip' },
+      });
+    },
+  });
+
+  const res = await updater.download('10.8.1');
+  assert.equal(res.success, true);
+  assert.ok(states.some((s) => s.status === 'checking' && s.source === 'r2' && s.fallbackFrom === ''));
+  assert.ok(states.some((s) => s.status === 'downloading' && s.source === 'github' && s.fallbackFrom === 'r2'));
+  assert.ok(states.every((s) => Number.isFinite(s.bytesPerSecond) && s.bytesPerSecond >= 0));
+  assert.equal(updater.getState().status, 'downloaded');
+  assert.equal(updater.getState().source, 'github');
+  assert.equal(updater.getState().fallbackFrom, 'r2');
+  assert.equal(updater.getState().bytesPerSecond, 0);
 });
