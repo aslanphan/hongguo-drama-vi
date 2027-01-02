@@ -473,3 +473,13 @@ test('DIY module center, presets, account cards and #334 OpenCC S2T/T2S conversi
   assert.equal(convertToTraditional(translateTw('近期上线，敬请期待')), '近期上線，敬請期待');
   assert.equal(convertToTraditional(translateTw('预计1月15日上线')), '預計1月15日上線');
 });
+
+test('Xifan and Hema genre tags are translated in every language', () => {
+  const load = name => JSON.parse(readFileSync(new URL(`../../i18n/${name}.json`, import.meta.url)));
+  const [en, tw, vi] = ['en', 'zh-TW', 'vi'].map(load);
+  assert.deepEqual([vi['仿真人动态漫'], en['仿真人动态漫'], tw['仿真人动态漫']], ['Hoạt hình tả thực', 'Lifelike animation', '仿真人動態漫']);
+  for (const tag of ['职场员工', '草根女孩', '亲情', '神医', '赘婿', '破镜重圆', '后悔流']) {
+    assert.ok(tw[tag], tag);
+    for (const dictionary of [en, vi]) assert.doesNotMatch(dictionary[tag] ?? tag, /[\u4e00-\u9fff]/, tag);
+  }
+});
